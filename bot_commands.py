@@ -95,6 +95,55 @@ class BotCommands:
         message = self.product_manager.get_product_list_display()
         await interaction.response.send_message(message)
 
+    async def _set_product_enabled(
+        self, interaction: discord.Interaction, name: str, enabled: bool
+    ) -> None:
+        """Shared helper to pause or resume monitoring for a product by name."""
+        existing = self.product_manager.get_product(name)
+        if existing is None:
+            await interaction.response.send_message(
+                f"❌ Product '{name}' not found!", ephemeral=True
+            )
+            return
+
+        if existing.enabled == enabled:
+            state_msg = "already enabled" if enabled else "already paused"
+            emoji = "▶️" if enabled else "⏸️"
+            await interaction.response.send_message(
+                f"{emoji} Product '{name}' is {state_msg}.", ephemeral=True
+            )
+            return
+
+        updated = self.product_manager.set_product_enabled(name, enabled)
+        if updated is None:
+            await interaction.response.send_message(
+                f"❌ Product '{name}' not found!", ephemeral=True
+            )
+            return
+
+        state_label = "resumed" if enabled else "paused"
+        self.product_manager.db.add_history(
+            product_id=updated.id,
+            product_name=updated.name,
+            status=state_label,
+            notification_sent=False,
+            message=f"Monitoring {state_label} for {updated.name}.",
+        )
+        emoji = "▶️" if enabled else "⏸️"
+        verb = "Resumed" if enabled else "Paused"
+        await interaction.response.send_message(
+            f"{emoji} {verb} monitoring for '{updated.name}'."
+        )
+        logging.info("%s monitoring for '%s' by %s", verb, name, interaction.user)
+
+    async def pause_product(self, interaction: discord.Interaction, name: str):
+        """Pause stock monitoring for a product."""
+        await self._set_product_enabled(interaction, name, enabled=False)
+
+    async def resume_product(self, interaction: discord.Interaction, name: str):
+        """Resume stock monitoring for a product."""
+        await self._set_product_enabled(interaction, name, enabled=True)
+
 
 # Create standalone command functions for the command tree
 def create_commands(product_manager: "ProductManager"):
@@ -138,4 +187,23 @@ def create_commands(product_manager: "ProductManager"):
     async def list_products(interaction: discord.Interaction):
         await bot_commands.list_products(interaction)
 
-    return ping, add_product, remove_product, list_products
+    @discord.app_commands.command(
+        name="pause_product", description="Pause stock monitoring for a product"
+    )
+    async def pause_product(interaction: discord.Interaction, name: str):
+        await bot_commands.pause_product(interaction, name)
+
+    @discord.app_commands.command(
+        name="resume_product", description="Resume stock monitoring for a product"
+    )
+    async def resume_product(interaction: discord.Interaction, name: str):
+        await bot_commands.resume_product(interaction, name)
+
+    return (
+        ping,
+        add_product,
+        remove_product,
+        list_products,
+        pause_product,
+        resume_product,
+    )

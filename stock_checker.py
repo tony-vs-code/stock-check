@@ -32,6 +32,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+class ProductPausedError(ValueError):
+    """Raised when attempting to check stock for a paused product."""
+
+
 VALID_STRATEGIES: tuple[str, ...] = (
     "auto",
     "json_ld",
@@ -1463,6 +1468,11 @@ class StockMonitor:
         product = self.db.get_product(product_id)
         if product is None:
             return None
+        if not product.get("enabled", True):
+            raise ProductPausedError(
+                f"Product '{product['name']}' is paused. "
+                "Enable monitoring before checking stock."
+            )
 
         async with self._check_lock:
             self.is_checking = True
@@ -1474,18 +1484,19 @@ class StockMonitor:
                 self.is_checking = False
 
     async def check_all(self, record_unchanged: bool = False) -> list[dict[str, Any]]:
-        """Check all monitored products sequentially under a lock."""
+        """Check all enabled monitored products sequentially under a lock."""
         async with self._check_lock:
             self.is_checking = True
             results: list[dict[str, Any]] = []
             try:
-                products = self.db.list_products()
+                products = self.db.list_enabled_products()
                 for product in products:
                     updated = await self._check_and_record(
                         product, record_unchanged=record_unchanged
                     )
                     results.append(updated)
-                self.last_check = utc_now_iso()
+                if products:
+                    self.last_check = utc_now_iso()
                 return results
             finally:
                 self.is_checking = False
@@ -1544,7 +1555,7 @@ class StockMonitor:
                 continue
 
             try:
-                if self.db.list_products():
+                if self.db.list_enabled_products():
                     await self.check_all(record_unchanged=False)
             except asyncio.CancelledError:
                 break

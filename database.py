@@ -87,7 +87,7 @@ class Database:
                 conn.close()
 
     _PRODUCT_COLUMNS = (
-        "id, name, url, selector, strategy, strategy_details, in_stock, "
+        "id, name, url, selector, strategy, strategy_details, in_stock, enabled, "
         "current_price, currency, previous_price, "
         "last_checked, last_status_change, last_error, created_at"
     )
@@ -125,6 +125,7 @@ class Database:
                 strategy TEXT DEFAULT 'auto',
                 strategy_details TEXT,
                 in_stock INTEGER DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
                 current_price REAL,
                 currency TEXT DEFAULT 'USD',
                 previous_price REAL,
@@ -151,6 +152,10 @@ class Database:
             conn.execute("ALTER TABLE products ADD COLUMN currency TEXT DEFAULT 'USD'")
         if "previous_price" not in existing_columns:
             conn.execute("ALTER TABLE products ADD COLUMN previous_price REAL")
+        if "enabled" not in existing_columns:
+            conn.execute(
+                "ALTER TABLE products ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"
+            )
 
         conn.execute(
             """
@@ -240,15 +245,17 @@ class Database:
             url = str(item.get("url", "")).strip()
             selector = str(item.get("selector", "")).strip()
             strategy = str(item.get("strategy", "auto") or "auto").strip()
+            raw_enabled = item.get("enabled", True)
+            enabled = int(bool(True if raw_enabled is None else raw_enabled))
             if not (name and url):
                 continue
             conn.execute(
                 """
                 INSERT OR IGNORE INTO products
-                    (name, url, selector, strategy, in_stock, created_at)
-                VALUES (?, ?, ?, ?, 0, ?)
+                    (name, url, selector, strategy, in_stock, enabled, created_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
                 """,
-                (name, url, selector, strategy, now),
+                (name, url, selector, strategy, enabled, now),
             )
             imported += 1
 
@@ -325,6 +332,7 @@ class Database:
             "strategy": row["strategy"] or "auto",
             "strategy_details": row["strategy_details"],
             "in_stock": bool(row["in_stock"]),
+            "enabled": bool(row["enabled"]) if row["enabled"] is not None else True,
             "current_price": row["current_price"],
             "currency": row["currency"] or "USD",
             "previous_price": row["previous_price"],
@@ -341,6 +349,19 @@ class Database:
                 f"""
                 SELECT {self._PRODUCT_COLUMNS}
                 FROM products
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            return [self._row_to_product(row) for row in rows]
+
+    def list_enabled_products(self) -> list[dict[str, Any]]:
+        """List enabled monitored products ordered by ID."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {self._PRODUCT_COLUMNS}
+                FROM products
+                WHERE enabled = 1
                 ORDER BY id ASC
                 """
             ).fetchall()
@@ -386,20 +407,22 @@ class Database:
         current_price: Optional[float] = None,
         currency: str = "USD",
         previous_price: Optional[float] = None,
+        enabled: bool = True,
     ) -> dict[str, Any]:
         """Create a new product and return its full record."""
         now = utc_now_iso()
         clean_strategy = (strategy or "auto").strip().lower()
         clean_currency = (currency or "USD").strip().upper() or "USD"
+        enabled_int = int(bool(enabled))
         with self._connection() as conn:
             try:
                 cursor = conn.execute(
                     """
                     INSERT INTO products
                         (name, url, selector, strategy, strategy_details,
-                         in_stock, current_price, currency, previous_price,
+                         in_stock, enabled, current_price, currency, previous_price,
                          created_at)
-                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         name,
@@ -407,6 +430,7 @@ class Database:
                         selector,
                         clean_strategy,
                         strategy_details,
+                        enabled_int,
                         current_price,
                         clean_currency,
                         previous_price,
@@ -439,6 +463,7 @@ class Database:
         current_price: Optional[float] = None,
         currency: str = "USD",
         previous_price: Optional[float] = None,
+        enabled: bool = True,
     ) -> dict[str, Any]:
         """Alias for create_product()."""
         return self.create_product(
@@ -450,6 +475,7 @@ class Database:
             current_price=current_price,
             currency=currency,
             previous_price=previous_price,
+            enabled=enabled,
         )
 
     def update_product(
@@ -463,6 +489,7 @@ class Database:
         current_price: Optional[float] = None,
         currency: Optional[str] = None,
         previous_price: Optional[float] = None,
+        enabled: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
         """Update an existing product's fields and return the updated record."""
         with self._connection() as conn:
@@ -505,6 +532,13 @@ class Database:
                 if previous_price is not None
                 else existing["previous_price"]
             )
+            new_enabled = (
+                int(bool(enabled))
+                if enabled is not None
+                else (
+                    1 if existing["enabled"] is None else int(bool(existing["enabled"]))
+                )
+            )
 
             try:
                 conn.execute(
@@ -512,7 +546,8 @@ class Database:
                     UPDATE products
                     SET name = ?, url = ?, selector = ?,
                         strategy = ?, strategy_details = ?,
-                        current_price = ?, currency = ?, previous_price = ?
+                        current_price = ?, currency = ?, previous_price = ?,
+                        enabled = ?
                     WHERE id = ?
                     """,
                     (
@@ -524,6 +559,7 @@ class Database:
                         new_current_price,
                         new_currency,
                         new_previous_price,
+                        new_enabled,
                         product_id,
                     ),
                 )
@@ -547,6 +583,12 @@ class Database:
                 (product_id,),
             ).fetchone()
             return self._row_to_product(updated)
+
+    def set_product_enabled(
+        self, product_id: int, enabled: bool
+    ) -> Optional[dict[str, Any]]:
+        """Enable or disable monitoring for a product by ID."""
+        return self.update_product(product_id=product_id, enabled=bool(enabled))
 
     def delete_product(self, product_id: int) -> bool:
         """Delete a product by ID. Returns True if a row was removed."""

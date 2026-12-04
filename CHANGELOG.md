@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-04
+
+### Added
+- **Per-Product Pause / Enable-Disable Monitoring (`database.py`, `product_manager.py`, `stock_checker.py`, `api.py`)**: Added persistent `enabled` state (`INTEGER NOT NULL DEFAULT 1`) with automatic SQLite `ALTER TABLE` migration and legacy `products.json` support, `PATCH /api/products/{id}/enabled` endpoint, `enabled` support in `POST /api/products` and `PUT /api/products/{id}`, transition-only Activity Log auditing (`paused` / `resumed`), `paused_count` and active-only counts in `GET /api/status`, and `skipped_count` reporting in `POST /api/check-all`.
+- **Zero-Fetch Paused Check Enforcement (`stock_checker.py`, `api.py`)**: Excluded paused products from background polling and bulk checks, and returned `409 Conflict` on single-item manual checks (`POST /api/products/{id}/check`) for paused items without performing HTTP fetches, rate-limit waits, or notifications.
+- **Dashboard Pause & Resume UI (`static/index.html`, `static/app.js`, `static/styles.css`)**: Added inline enable/pause toggle switches on product cards, `Monitoring Enabled` toggle in the Add / Edit Product modal, `Paused` summary stat card and filter pill, dimmed paused card styling with disabled `Check Now` button, automatic `Paused` header status pill and disabled `Check All Now` when all products are paused, `Check All` skipped-count toast reporting, and `Paused` / `Resumed` Activity Log badges.
+- **Discord Bot Pause & Resume Parity (`bot_commands.py`, `discord_client.py`)**: Added `/pause_product` and `/resume_product` slash commands and `(Paused)` indicators in `/list_products`.
+- **Expanded Test Coverage (`test_main.py`)**: Expanded automated test coverage to 49 passing tests covering SQLite migrations, pause/resume API lifecycle, zero-fetch enforcement, resume restoration, Discord commands, and cross-tier frontend/backend contracts.
+
+### Changed
+- **Application Version (`config.py`, `pyproject.toml`, `README.md`)**: Bumped version to `0.5.0`.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added
