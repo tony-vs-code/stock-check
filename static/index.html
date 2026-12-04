@@ -99,6 +99,20 @@
           </div>
         </article>
 
+        <article class="stat-card stat-card--amber">
+          <div class="stat-icon stat-icon--amber" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="10" y1="15" x2="10" y2="9" />
+              <line x1="14" y1="15" x2="14" y2="9" />
+            </svg>
+          </div>
+          <div class="stat-body">
+            <span class="stat-label">Paused</span>
+            <strong id="stat-paused" class="stat-value stat-value--amber">0</strong>
+          </div>
+        </article>
+
         <article class="stat-card">
           <div class="stat-icon stat-icon--cyan" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -173,6 +187,9 @@
             </button>
             <button type="button" class="filter-pill" data-filter="out_of_stock">
               Out of Stock <span id="filter-count-out-of-stock" class="filter-count">0</span>
+            </button>
+            <button type="button" class="filter-pill" data-filter="paused">
+              Paused <span id="filter-count-paused" class="filter-count">0</span>
             </button>
             <button type="button" class="filter-pill" data-filter="error">
               Error <span id="filter-count-error" class="filter-count">0</span>
@@ -666,6 +683,21 @@
               </button>
             </div>
           </div>
+        </div>
+
+        <div class="toggle-row">
+          <div class="toggle-info">
+            <label for="product-enabled-input" class="form-label toggle-label">
+              Monitoring Enabled
+            </label>
+            <p class="form-hint">
+              Run scheduled stock checks and send alerts for this product.
+            </p>
+          </div>
+          <label class="switch">
+            <input id="product-enabled-input" type="checkbox" checked />
+            <span class="switch-slider"></span>
+          </label>
         </div>
 
         <div id="selector-test-result" class="inline-feedback is-hidden" role="status" aria-live="polite"></div>

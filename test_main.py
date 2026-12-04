@@ -330,6 +330,7 @@ def test_status_and_products_api_lifecycle(client: TestClient) -> None:
         "total_products": 0,
         "in_stock_count": 0,
         "out_of_stock_count": 0,
+        "paused_count": 0,
         "discord_configured": False,
         "discord_connected": False,
         "notifications_enabled": True,
@@ -608,6 +609,7 @@ def test_empty_states_and_invalid_product_inputs(client: TestClient) -> None:
     assert empty_check.status_code == 200
     assert empty_check.json() == {
         "checked": 0,
+        "skipped_count": 0,
         "in_stock_count": 0,
         "out_of_stock_count": 0,
         "products": [],
@@ -1481,8 +1483,17 @@ async def test_bot_commands_add_product_strategy_and_selector_display(
     assert "**Selector:** button[label='Add to Cart']" in msg2
 
     # Ensure slash command wrapper builds cleanly
-    ping, add_cmd, remove_cmd, list_cmd = create_commands(pm)
+    (
+        ping,
+        add_cmd,
+        remove_cmd,
+        list_cmd,
+        pause_cmd,
+        resume_cmd,
+    ) = create_commands(pm)
     assert add_cmd.name == "add_product"
+    assert pause_cmd.name == "pause_product"
+    assert resume_cmd.name == "resume_product"
     assert [p.name for p in add_cmd.parameters] == [
         "name",
         "url",
@@ -2677,3 +2688,560 @@ def test_cross_tier_frontend_contracts_for_new_features(client: TestClient) -> N
         "previous_price",
     ):
         assert fragment in js
+
+
+# ----------------------------------------------------------------------
+# Pause / Resume Individual Product Monitoring Tests
+# ----------------------------------------------------------------------
+
+
+def test_sqlite_migration_adds_enabled_column_and_json_migration(
+    tmp_path: Path,
+) -> None:
+    """Verify legacy DBs migrate enabled column and products.json preserves enabled."""
+    import json
+    import sqlite3
+
+    # 1. Existing DB without enabled column
+    db_path = tmp_path / "legacy_v3.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            url TEXT NOT NULL,
+            selector TEXT NOT NULL DEFAULT '',
+            strategy TEXT DEFAULT 'auto',
+            strategy_details TEXT,
+            in_stock INTEGER DEFAULT 0,
+            current_price REAL,
+            currency TEXT DEFAULT 'USD',
+            previous_price REAL,
+            last_checked TIMESTAMP,
+            last_status_change TIMESTAMP,
+            last_error TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO products (name, url, selector, in_stock)
+        VALUES ('Legacy Active', 'https://example.com/active', '.buy', 0)
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = Database(db_path=str(db_path), products_file=str(tmp_path / "none.json"))
+    with sqlite3.connect(str(db_path)) as verify_conn:
+        cols = {
+            row[1]
+            for row in verify_conn.execute("PRAGMA table_info(products)").fetchall()
+        }
+    assert "enabled" in cols
+
+    items = migrated.list_products()
+    assert len(items) == 1
+    assert items[0]["enabled"] is True
+
+    # 2. Legacy products.json migration preserves optional enabled flag
+    json_path = tmp_path / "products.json"
+    json_path.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "JSON Enabled",
+                    "url": "https://example.com/1",
+                    "selector": ".buy",
+                },
+                {
+                    "name": "JSON Paused",
+                    "url": "https://example.com/2",
+                    "selector": ".buy",
+                    "enabled": False,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    json_db = Database(
+        db_path=str(tmp_path / "from_json.db"), products_file=str(json_path)
+    )
+    all_prods = {p["name"]: p for p in json_db.list_products()}
+    assert all_prods["JSON Enabled"]["enabled"] is True
+    assert all_prods["JSON Paused"]["enabled"] is False
+    assert [p["name"] for p in json_db.list_enabled_products()] == ["JSON Enabled"]
+
+
+def test_pause_resume_api_lifecycle_and_history(client: TestClient) -> None:
+    """Verify creating, toggling via PATCH/PUT, 404s, and transition-only history."""
+    # Default enabled=True
+    r1 = client.post(
+        "/api/products",
+        json={"name": "Default Active", "url": "https://example.com/a"},
+    )
+    assert r1.status_code == 201
+    p1 = r1.json()
+    assert p1["enabled"] is True
+
+    # Explicit enabled=False
+    r2 = client.post(
+        "/api/products",
+        json={
+            "name": "Created Paused",
+            "url": "https://example.com/b",
+            "enabled": False,
+        },
+    )
+    assert r2.status_code == 201
+    p2 = r2.json()
+    assert p2["enabled"] is False
+
+    # 404 on non-existent product PATCH
+    assert (
+        client.patch("/api/products/9999/enabled", json={"enabled": False}).status_code
+        == 404
+    )
+
+    # 422 validation on missing or invalid PATCH body
+    assert client.patch(f"/api/products/{p1['id']}/enabled", json={}).status_code == 422
+    assert (
+        client.patch(
+            f"/api/products/{p1['id']}/enabled", json={"enabled": "not-a-bool"}
+        ).status_code
+        == 422
+    )
+
+    # GET /api/products includes enabled on every product
+    listed = {p["name"]: p for p in client.get("/api/products").json()}
+    assert listed["Default Active"]["enabled"] is True
+    assert listed["Created Paused"]["enabled"] is False
+
+    # Toggle p1 -> paused via PATCH
+    patch_pause = client.patch(
+        f"/api/products/{p1['id']}/enabled", json={"enabled": False}
+    )
+    assert patch_pause.status_code == 200
+    assert patch_pause.json()["enabled"] is False
+
+    # Idempotent PATCH (already paused) does not duplicate history
+    patch_pause_again = client.patch(
+        f"/api/products/{p1['id']}/enabled", json={"enabled": False}
+    )
+    assert patch_pause_again.status_code == 200
+    assert patch_pause_again.json()["enabled"] is False
+
+    # Resume p1 via PUT
+    put_resume = client.put(f"/api/products/{p1['id']}", json={"enabled": True})
+    assert put_resume.status_code == 200
+    assert put_resume.json()["enabled"] is True
+
+    # Idempotent PUT does not add extra history
+    put_resume_again = client.put(f"/api/products/{p1['id']}", json={"enabled": True})
+    assert put_resume_again.status_code == 200
+
+    history = client.get("/api/history?limit=10").json()
+    assert len(history) == 2
+    assert history[0]["status"] == "resumed"
+    assert history[0]["notification_sent"] is False
+    assert history[0]["message"] == "Monitoring resumed for Default Active."
+    assert history[1]["status"] == "paused"
+    assert history[1]["notification_sent"] is False
+    assert history[1]["message"] == "Monitoring paused for Default Active."
+
+
+def test_paused_product_skips_checks_zero_http_calls_and_status_counts(
+    client: TestClient,
+) -> None:
+    """Verify paused products are skipped across single check, check-all, and status."""
+
+    # Create two products: one enabled (in stock), one paused (was in stock)
+    p_active = client.post(
+        "/api/products",
+        json={
+            "name": "Active Router",
+            "url": "https://example.com/active-router",
+            "strategy": "text_heuristic",
+        },
+    ).json()
+    p_paused = client.post(
+        "/api/products",
+        json={
+            "name": "Paused Switch",
+            "url": "https://example.com/paused-switch",
+            "strategy": "text_heuristic",
+        },
+    ).json()
+
+    # Check both while enabled -> both in stock
+    with patch(
+        "stock_checker.fetch_product_page",
+        new=AsyncMock(return_value="<button>Add to Cart</button>"),
+    ):
+        assert client.post("/api/check-all").json()["checked"] == 2
+
+    # Pause the second product (even though its last known in_stock was True)
+    assert (
+        client.patch(
+            f"/api/products/{p_paused['id']}/enabled", json={"enabled": False}
+        ).status_code
+        == 200
+    )
+
+    # /api/status counts paused product separately from in_stock / out_of_stock
+    status_data = client.get("/api/status").json()
+    assert status_data["total_products"] == 2
+    assert status_data["in_stock_count"] == 1
+    assert status_data["out_of_stock_count"] == 0
+    assert status_data["paused_count"] == 1
+
+    # Single-product manual check on paused product returns 409 with ZERO HTTP fetches
+    fetch_mock = AsyncMock(return_value="<button>Add to Cart</button>")
+    with patch("stock_checker.fetch_product_page", new=fetch_mock):
+        single_res = client.post(f"/api/products/{p_paused['id']}/check")
+    assert single_res.status_code == 409
+    assert "paused" in single_res.json()["detail"].lower()
+    assert fetch_mock.await_count == 0
+
+    # Bulk check-all only fetches the enabled product and reports skipped_count=1
+    fetch_all_mock = AsyncMock(return_value="<div>Out of Stock</div>")
+    with patch("stock_checker.fetch_product_page", new=fetch_all_mock):
+        chk_all = client.post("/api/check-all")
+    assert chk_all.status_code == 200
+    chk_json = chk_all.json()
+    assert chk_json["checked"] == 1
+    assert chk_json["skipped_count"] == 1
+    assert chk_json["in_stock_count"] == 0
+    assert chk_json["out_of_stock_count"] == 1
+    assert [p["id"] for p in chk_json["products"]] == [p_active["id"]]
+    assert fetch_all_mock.await_count == 1
+
+    # Pause remaining active product -> check-all skips both with zero HTTP calls
+    assert (
+        client.patch(
+            f"/api/products/{p_active['id']}/enabled", json={"enabled": False}
+        ).status_code
+        == 200
+    )
+    with patch("stock_checker.fetch_product_page", new=AsyncMock()) as zero_fetch:
+        all_paused_chk = client.post("/api/check-all")
+    assert all_paused_chk.status_code == 200
+    assert all_paused_chk.json() == {
+        "checked": 0,
+        "skipped_count": 2,
+        "in_stock_count": 0,
+        "out_of_stock_count": 0,
+        "products": [],
+    }
+    assert zero_fetch.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_stock_monitor_paused_product_and_run_loop(temp_db: Database) -> None:
+    """Verify StockMonitor raises ProductPausedError and skips all-paused runs."""
+    import asyncio
+
+    from stock_checker import ProductPausedError, StockMonitor
+
+    p1 = temp_db.create_product(
+        name="Paused Direct", url="https://example.com/pd", enabled=False
+    )
+    monitor = StockMonitor(temp_db)
+    direct_fetch = AsyncMock(return_value="<div>In Stock</div>")
+    with patch("stock_checker.fetch_product_page", new=direct_fetch):
+        with pytest.raises(ProductPausedError):
+            await monitor.check_product_by_id(p1["id"])
+        checked_list = await monitor.check_all()
+
+    assert checked_list == []
+    assert monitor.last_check is None
+    assert direct_fetch.await_count == 0
+    assert temp_db.get_product(p1["id"])["last_checked"] is None
+
+    # Background _run_loop skips check_all when all products are paused
+    monitor.get_check_interval = lambda: 0.01  # type: ignore[method-assign]
+    monitor.check_all = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    monitor.start()
+    await asyncio.sleep(0.05)
+    await monitor.stop()
+    assert monitor.check_all.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_discord_pause_resume_and_list_display(temp_db: Database) -> None:
+    """Verify Discord /pause_product, /resume_product, and /list_products indicator."""
+    from unittest.mock import MagicMock
+
+    from bot_commands import BotCommands, create_commands
+
+    pm = ProductManager(db=temp_db)
+    pm.add_product("U7 Pro", "https://example.com/u7")
+    pm.add_product("UDM SE", "https://example.com/udm")
+    commands = BotCommands(pm)
+
+    def _make_interaction():
+        inter = MagicMock()
+        inter.user = "tester#0001"
+        inter.response = MagicMock()
+        inter.response.send_message = AsyncMock()
+        return inter
+
+    # Missing product for both pause and resume
+    i_missing = _make_interaction()
+    await commands.pause_product(i_missing, "NoSuchItem")
+    assert "not found" in i_missing.response.send_message.await_args.args[0].lower()
+    assert i_missing.response.send_message.await_args.kwargs["ephemeral"] is True
+
+    i_missing_resume = _make_interaction()
+    await commands.resume_product(i_missing_resume, "NoSuchItem")
+    assert (
+        "not found" in i_missing_resume.response.send_message.await_args.args[0].lower()
+    )
+    assert i_missing_resume.response.send_message.await_args.kwargs["ephemeral"] is True
+
+    # Pause existing product
+    i_pause = _make_interaction()
+    await commands.pause_product(i_pause, "U7 Pro")
+    assert "Paused" in i_pause.response.send_message.await_args.args[0]
+    assert pm.get_product("U7 Pro").enabled is False
+
+    # Already paused
+    i_pause_again = _make_interaction()
+    await commands.pause_product(i_pause_again, "U7 Pro")
+    assert (
+        "already paused"
+        in i_pause_again.response.send_message.await_args.args[0].lower()
+    )
+    assert i_pause_again.response.send_message.await_args.kwargs["ephemeral"] is True
+
+    # List display shows (Paused) only on paused product
+    display = pm.get_product_list_display()
+    assert "• **U7 Pro** (Paused): <https://example.com/u7>" in display
+    assert "• **UDM SE**: <https://example.com/udm>" in display
+
+    # Resume product
+    i_resume = _make_interaction()
+    await commands.resume_product(i_resume, "U7 Pro")
+    assert "Resumed" in i_resume.response.send_message.await_args.args[0]
+    assert pm.get_product("U7 Pro").enabled is True
+
+    # Already enabled
+    i_resume_again = _make_interaction()
+    await commands.resume_product(i_resume_again, "U7 Pro")
+    assert (
+        "already enabled"
+        in i_resume_again.response.send_message.await_args.args[0].lower()
+    )
+    assert i_resume_again.response.send_message.await_args.kwargs["ephemeral"] is True
+
+    # History recorded pause and resume
+    hist = temp_db.get_history(limit=10)
+    assert [h["status"] for h in hist] == ["resumed", "paused"]
+
+    # Slash commands registered cleanly
+    cmds = create_commands(pm)
+    assert [c.name for c in cmds] == [
+        "ping",
+        "add_product",
+        "remove_product",
+        "list_products",
+        "pause_product",
+        "resume_product",
+    ]
+
+
+def test_paused_check_zero_rate_limit_notifications_and_resume_restores(
+    client: TestClient,
+) -> None:
+    """Verify paused checks avoid rate limits/mutations and resume restores all."""
+    import time
+
+    # Configure domain rate limit + notifications
+    assert (
+        client.post(
+            "/api/settings",
+            json={
+                "domain_rate_limit_delay": 5.0,
+                "notifications_enabled": True,
+                "webhook_enabled": True,
+                "webhook_url": "https://hooks.example.com/stock",
+            },
+        ).status_code
+        == 200
+    )
+
+    p1 = client.post(
+        "/api/products",
+        json={
+            "name": "Rate Limited Item",
+            "url": "https://example.com/rl-item",
+            "strategy": "text_heuristic",
+        },
+    ).json()
+    p2_paused_oos = client.post(
+        "/api/products",
+        json={
+            "name": "Paused Out Of Stock",
+            "url": "https://example.com/rl-oos",
+            "strategy": "text_heuristic",
+            "enabled": False,
+        },
+    ).json()
+
+    # Initial check establishes last_checked timestamp while out of stock
+    with (
+        patch(
+            "stock_checker.utc_now_iso",
+            return_value="2026-12-04T00:00:01Z",
+        ),
+        patch(
+            "stock_checker.fetch_product_page",
+            new=AsyncMock(return_value="<div>Out of Stock</div>"),
+        ),
+    ):
+        first_check = client.post(f"/api/products/{p1['id']}/check")
+    assert first_check.status_code == 200
+    original_last_checked = first_check.json()["last_checked"]
+    assert original_last_checked == "2026-12-04T00:00:01Z"
+    assert first_check.json()["in_stock"] is False
+
+    # Pause p1 and verify status counts exclude both paused OOS items
+    assert (
+        client.patch(
+            f"/api/products/{p1['id']}/enabled", json={"enabled": False}
+        ).status_code
+        == 200
+    )
+    status_all_paused = client.get("/api/status").json()
+    assert status_all_paused["total_products"] == 2
+    assert status_all_paused["in_stock_count"] == 0
+    assert status_all_paused["out_of_stock_count"] == 0
+    assert status_all_paused["paused_count"] == 2
+
+    # Check paused p1: 409 immediately, zero waits, zero DB changes, zero alerts
+    rate_limit_spy = AsyncMock()
+    fetch_spy = AsyncMock(return_value="<button>Add to Cart</button>")
+    webhook_spy = AsyncMock(return_value=(True, None))
+    start = time.monotonic()
+    with (
+        patch.object(
+            client.app.state.monitor._rate_limiter,
+            "wait_if_needed",
+            new=rate_limit_spy,
+        ),
+        patch("stock_checker.fetch_product_page", new=fetch_spy),
+        patch("stock_checker.send_webhook_notification", new=webhook_spy),
+    ):
+        paused_res = client.post(f"/api/products/{p1['id']}/check")
+    elapsed = time.monotonic() - start
+    assert paused_res.status_code == 409
+    assert elapsed < 1.0
+    assert rate_limit_spy.await_count == 0
+    assert fetch_spy.await_count == 0
+    assert webhook_spy.await_count == 0
+
+    after_paused_db = {p["id"]: p for p in client.get("/api/products").json()}
+    assert after_paused_db[p1["id"]]["last_checked"] == original_last_checked
+    assert after_paused_db[p1["id"]]["in_stock"] is False
+
+    # Resume p1 -> single check, check-all, and alert delivery immediately work again
+    assert (
+        client.patch(
+            f"/api/products/{p1['id']}/enabled", json={"enabled": True}
+        ).status_code
+        == 200
+    )
+    with (
+        patch(
+            "stock_checker.utc_now_iso",
+            return_value="2026-12-04T00:00:02Z",
+        ),
+        patch.object(
+            client.app.state.monitor._rate_limiter,
+            "wait_if_needed",
+            new=AsyncMock(),
+        ),
+        patch(
+            "stock_checker.fetch_product_page",
+            new=AsyncMock(return_value="<button>Add to Cart</button>"),
+        ),
+        patch(
+            "stock_checker.send_webhook_notification",
+            new=AsyncMock(return_value=(True, None)),
+        ) as resumed_webhook,
+    ):
+        resumed_single = client.post(f"/api/products/{p1['id']}/check")
+        assert resumed_single.status_code == 200
+        assert resumed_single.json()["in_stock"] is True
+        assert resumed_single.json()["last_checked"] == "2026-12-04T00:00:02Z"
+        assert resumed_webhook.await_count == 1
+
+    with (
+        patch.object(
+            client.app.state.monitor._rate_limiter,
+            "wait_if_needed",
+            new=AsyncMock(),
+        ),
+        patch(
+            "stock_checker.fetch_product_page",
+            new=AsyncMock(return_value="<button>Add to Cart</button>"),
+        ) as resumed_all_fetch,
+    ):
+        resumed_all = client.post("/api/check-all")
+    assert resumed_all.status_code == 200
+    resumed_all_json = resumed_all.json()
+    assert resumed_all_json["checked"] == 1
+    assert resumed_all_json["skipped_count"] == 1
+    assert [p["id"] for p in resumed_all_json["products"]] == [p1["id"]]
+    assert p2_paused_oos["id"] not in [p["id"] for p in resumed_all_json["products"]]
+    assert resumed_all_fetch.await_count == 1
+
+
+def test_cross_tier_frontend_contracts_for_pause_feature(client: TestClient) -> None:
+    """Verify HTML, JS, and CSS contracts for per-product pause/resume UI."""
+    root = Path(__file__).resolve().parent
+    html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    css = (root / "static" / "styles.css").read_text(encoding="utf-8")
+
+    # Required HTML DOM elements and attributes
+    for elem_id in (
+        "stat-paused",
+        "filter-count-paused",
+        "product-enabled-input",
+        "btn-check-all",
+    ):
+        assert f'id="{elem_id}"' in html
+    assert 'data-filter="paused"' in html
+
+    # Required JS contracts: endpoints, state selectors, badges, and filter predicates
+    for fragment in (
+        "stat-paused",
+        "paused_count",
+        "status-pill--paused",
+        "filter-count-paused",
+        'state.statusFilter === "paused"',
+        "js-toggle-product-enabled",
+        "badge--paused",
+        "product-paused-notice",
+        "product-card--paused",
+        "js-check-product",
+        "product-enabled-input",
+        "/enabled",
+        'method: "PATCH"',
+        'entry.status === "paused"',
+        'entry.status === "resumed"',
+        "skipped_count",
+    ):
+        assert fragment in js
+
+    # Required CSS styling classes
+    for css_class in (
+        ".status-pill--paused",
+        ".product-card--paused",
+        ".badge--paused",
+        ".product-paused-notice",
+    ):
+        assert css_class in css

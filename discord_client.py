@@ -38,14 +38,21 @@ class UBStockClient(discord.Client):
 
         from bot_commands import create_commands
 
-        ping, add_product, remove_product, list_products = create_commands(
-            self.product_manager
-        )
+        (
+            ping,
+            add_product,
+            remove_product,
+            list_products,
+            pause_product,
+            resume_product,
+        ) = create_commands(self.product_manager)
 
         self.tree.add_command(ping)
         self.tree.add_command(add_product)
         self.tree.add_command(remove_product)
         self.tree.add_command(list_products)
+        self.tree.add_command(pause_product)
+        self.tree.add_command(resume_product)
 
         try:
             synced = await self.tree.sync()
@@ -65,6 +72,8 @@ class UBStockClient(discord.Client):
                         "**Available Commands:**\n"
                         "• `/add_product` - Add a new product to monitor\n"
                         "• `/list_products` - View all monitored products\n"
+                        "• `/pause_product` - Pause monitoring for a product\n"
+                        "• `/resume_product` - Resume monitoring for a product\n"
                         "• `/remove_product` - Remove a product from monitoring\n\n"
                         "You can also manage everything from the Web UI!"
                     )

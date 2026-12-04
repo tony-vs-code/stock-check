@@ -48,6 +48,7 @@
     editingProductId: null,
     optionalSelectorExpanded: false,
     checkingProductIds: new Set(),
+    togglingProductIds: new Set(),
     isCheckingAll: false,
     isRefreshing: false,
     settingsDirty: false,
@@ -308,6 +309,7 @@
     const totalEl = document.getElementById("stat-total-products");
     const inStockEl = document.getElementById("stat-in-stock");
     const outStockEl = document.getElementById("stat-out-of-stock");
+    const pausedEl = document.getElementById("stat-paused");
     const discordEl = document.getElementById("stat-discord-status");
     const intervalEl = document.getElementById("stat-check-interval");
     const lastCheckEl = document.getElementById("stat-last-check");
@@ -316,6 +318,7 @@
     if (totalEl) totalEl.textContent = String(st.total_products ?? 0);
     if (inStockEl) inStockEl.textContent = String(st.in_stock_count ?? 0);
     if (outStockEl) outStockEl.textContent = String(st.out_of_stock_count ?? 0);
+    if (pausedEl) pausedEl.textContent = String(st.paused_count ?? 0);
     if (intervalEl) intervalEl.textContent = formatInterval(st.check_interval);
 
     if (lastCheckEl) {
@@ -347,6 +350,7 @@
         "status-pill--active",
         "status-pill--checking",
         "status-pill--idle",
+        "status-pill--paused",
         "status-pill--unconfigured"
       );
 
@@ -356,6 +360,12 @@
       } else if (!st.discord_configured && (st.total_products ?? 0) === 0) {
         pill.classList.add("status-pill--unconfigured");
         pillText.textContent = "Unconfigured";
+      } else if (
+        (st.total_products ?? 0) > 0 &&
+        (st.paused_count ?? 0) >= (st.total_products ?? 0)
+      ) {
+        pill.classList.add("status-pill--paused");
+        pillText.textContent = "Paused";
       } else if ((st.total_products ?? 0) > 0) {
         pill.classList.add("status-pill--active");
         pillText.textContent = "Active";
@@ -367,7 +377,17 @@
 
     const checkAllBtn = document.getElementById("btn-check-all");
     if (checkAllBtn && !state.isCheckingAll) {
-      checkAllBtn.disabled = (st.total_products ?? 0) === 0;
+      const total = st.total_products ?? 0;
+      const paused = st.paused_count ?? 0;
+      const enabledCount = total - paused;
+      checkAllBtn.disabled = enabledCount <= 0;
+      if (total === 0) {
+        checkAllBtn.title = "No products to check";
+      } else if (enabledCount <= 0) {
+        checkAllBtn.title = "All products are paused";
+      } else {
+        checkAllBtn.title = "Check all enabled products now";
+      }
     }
   }
 
@@ -406,17 +426,28 @@
   function getFilteredProducts() {
     const query = state.searchQuery.trim().toLowerCase();
     return state.products.filter((product) => {
-      if (state.statusFilter === "in_stock" && !product.in_stock) {
+      if (
+        state.statusFilter === "in_stock" &&
+        (product.enabled === false || !product.in_stock)
+      ) {
         return false;
       }
-      if (state.statusFilter === "out_of_stock" && product.in_stock) {
+      if (
+        state.statusFilter === "out_of_stock" &&
+        (product.enabled === false || product.in_stock)
+      ) {
+        return false;
+      }
+      if (state.statusFilter === "paused" && product.enabled !== false) {
         return false;
       }
       if (state.statusFilter === "error" && !product.last_error) {
         return false;
       }
       if (query) {
-        const haystack = `${product.name || ""} ${product.url || ""} ${product.selector || ""} ${product.strategy || ""} ${product.strategy_details || ""}`.toLowerCase();
+        const statusText =
+          product.enabled === false ? "paused disabled" : "enabled monitoring";
+        const haystack = `${product.name || ""} ${product.url || ""} ${product.selector || ""} ${product.strategy || ""} ${product.strategy_details || ""} ${statusText}`.toLowerCase();
         if (!haystack.includes(query)) {
           return false;
         }
@@ -432,18 +463,29 @@
     const tabBadge = document.getElementById("tab-products-badge");
 
     const allCount = state.products.length;
-    const inStockCount = state.products.filter((p) => p.in_stock).length;
-    const outOfStockCount = allCount - inStockCount;
-    const errorCount = state.products.filter((p) => Boolean(p.last_error)).length;
+    const inStockCount = state.products.filter(
+      (p) => p.enabled !== false && p.in_stock
+    ).length;
+    const outOfStockCount = state.products.filter(
+      (p) => p.enabled !== false && !p.in_stock
+    ).length;
+    const pausedCount = state.products.filter(
+      (p) => p.enabled === false
+    ).length;
+    const errorCount = state.products.filter((p) =>
+      Boolean(p.last_error)
+    ).length;
 
     if (tabBadge) tabBadge.textContent = String(allCount);
     const countAllEl = document.getElementById("filter-count-all");
     const countInEl = document.getElementById("filter-count-in-stock");
     const countOutEl = document.getElementById("filter-count-out-of-stock");
+    const countPausedEl = document.getElementById("filter-count-paused");
     const countErrEl = document.getElementById("filter-count-error");
     if (countAllEl) countAllEl.textContent = String(allCount);
     if (countInEl) countInEl.textContent = String(inStockCount);
     if (countOutEl) countOutEl.textContent = String(outOfStockCount);
+    if (countPausedEl) countPausedEl.textContent = String(pausedCount);
     if (countErrEl) countErrEl.textContent = String(errorCount);
 
     if (!grid || !emptyState || !filterEmpty) {
@@ -473,7 +515,9 @@
 
     grid.innerHTML = filtered
       .map((product) => {
+        const isEnabled = product.enabled !== false;
         const isChecking = state.checkingProductIds.has(product.id);
+        const isToggling = state.togglingProductIds.has(product.id);
         const safeUrl = escapeHtml(sanitizeUrl(product.url));
         const safeDisplayUrl = escapeHtml(product.url);
         const safeName = escapeHtml(product.name);
@@ -490,15 +534,19 @@
         const strategyTooltip = product.strategy_details
           ? `${strategyMeta.label}: ${product.strategy_details}`
           : strategyMeta.label;
-        const cardStateClass = product.in_stock
-          ? "product-card--in-stock"
-          : "product-card--out-of-stock";
-
-        const statusBadge = product.last_error
-          ? `<span class="badge badge--error" title="${escapeHtml(product.last_error)}"><span class="badge-dot"></span>Error</span>`
+        const cardStateClass = !isEnabled
+          ? "product-card--paused"
           : product.in_stock
-            ? `<span class="badge badge--in-stock" title="${escapeHtml(strategyTooltip)}"><span class="badge-dot"></span>In Stock</span>`
-            : `<span class="badge badge--out-of-stock" title="${escapeHtml(strategyTooltip)}"><span class="badge-dot"></span>Out of Stock</span>`;
+            ? "product-card--in-stock"
+            : "product-card--out-of-stock";
+
+        const statusBadge = !isEnabled
+          ? `<span class="badge badge--paused" title="Stock monitoring is paused"><span class="badge-dot"></span>Paused</span>`
+          : product.last_error
+            ? `<span class="badge badge--error" title="${escapeHtml(product.last_error)}"><span class="badge-dot"></span>Error</span>`
+            : product.in_stock
+              ? `<span class="badge badge--in-stock" title="${escapeHtml(strategyTooltip)}"><span class="badge-dot"></span>In Stock</span>`
+              : `<span class="badge badge--out-of-stock" title="${escapeHtml(strategyTooltip)}"><span class="badge-dot"></span>Out of Stock</span>`;
 
         const strategyBadge = `<span class="strategy-badge strategy-badge--${safeStrategyKey}" title="${escapeHtml(strategyTooltip)}">${escapeHtml(strategyMeta.badge)}</span>`;
 
@@ -594,6 +642,10 @@
           : "No change yet";
         const statusChangeExact = formatExactTime(product.last_status_change);
 
+        const pausedNoticeMarkup = !isEnabled
+          ? `<div class="product-paused-notice">Monitoring paused — stock checks and alerts are skipped.</div>`
+          : "";
+
         const errorMarkup = product.last_error
           ? `<div class="product-error-box">Last error: ${escapeHtml(product.last_error)}</div>`
           : "";
@@ -601,6 +653,10 @@
         const checkBtnContent = isChecking
           ? `<span class="spinner" aria-hidden="true"></span><span>Checking...</span>`
           : `<svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span>Check Now</span>`;
+
+        const checkBtnTitle = !isEnabled
+          ? "Monitoring is paused — enable to check stock"
+          : "Run an immediate stock check";
 
         return `
           <article class="product-card ${cardStateClass}" data-product-id="${product.id}">
@@ -623,6 +679,7 @@
             </div>
 
             <div class="product-meta">
+              ${pausedNoticeMarkup}
               ${priceRowMarkup}
               ${methodMarkup}
               ${strategyDetailsMarkup}
@@ -635,12 +692,30 @@
               ${errorMarkup}
             </div>
 
+            <div class="product-toggle-wrap">
+              <span class="product-toggle-status ${isEnabled ? "product-toggle-status--active" : "product-toggle-status--paused"}">
+                ${isEnabled ? "Monitoring" : "Paused"}
+              </span>
+              <label class="switch switch--sm" title="${isEnabled ? "Pause monitoring for this product" : "Resume monitoring for this product"}">
+                <input
+                  type="checkbox"
+                  class="js-toggle-product-enabled"
+                  data-id="${product.id}"
+                  ${isEnabled ? "checked" : ""}
+                  ${isToggling ? "disabled" : ""}
+                  aria-label="Enable monitoring for ${safeName}"
+                />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+
             <div class="product-card-actions">
               <button
                 type="button"
                 class="btn btn-sm btn-secondary js-check-product"
                 data-id="${product.id}"
-                ${isChecking ? "disabled" : ""}
+                title="${checkBtnTitle}"
+                ${!isEnabled || isChecking || isToggling ? "disabled" : ""}
               >
                 ${checkBtnContent}
               </button>
@@ -705,6 +780,10 @@
           statusMarkup = `<span class="badge badge--out-of-stock"><span class="badge-dot"></span>Out of Stock</span>`;
         } else if (entry.status === "price_drop") {
           statusMarkup = `<span class="badge badge--price-drop"><span class="badge-dot"></span>Price Drop</span>`;
+        } else if (entry.status === "paused") {
+          statusMarkup = `<span class="badge badge--paused"><span class="badge-dot"></span>Paused</span>`;
+        } else if (entry.status === "resumed") {
+          statusMarkup = `<span class="badge badge--cyan"><span class="badge-dot"></span>Resumed</span>`;
         } else if (entry.status === "error") {
           statusMarkup = `<span class="badge badge--error"><span class="badge-dot"></span>Error</span>`;
         }
@@ -1011,6 +1090,7 @@
     const urlInput = document.getElementById("product-url-input");
     const strategySelect = document.getElementById("product-strategy-select");
     const selectorInput = document.getElementById("product-selector-input");
+    const enabledInput = document.getElementById("product-enabled-input");
     const saveLabel = document.getElementById("btn-save-product-label");
     const testResult = document.getElementById("selector-test-result");
     const formError = document.getElementById("product-form-error");
@@ -1037,6 +1117,9 @@
         savedStrategy === "css_selector"
           ? savedSelector || DEFAULT_SELECTOR
           : savedSelector;
+    }
+    if (enabledInput) {
+      enabledInput.checked = product ? product.enabled !== false : true;
     }
 
     syncStrategyUI();
@@ -1168,6 +1251,7 @@
     const urlInput = document.getElementById("product-url-input");
     const strategySelect = document.getElementById("product-strategy-select");
     const selectorInput = document.getElementById("product-selector-input");
+    const enabledInput = document.getElementById("product-enabled-input");
     const saveBtn = document.getElementById("btn-save-product");
     const saveLabel = document.getElementById("btn-save-product-label");
     const formError = document.getElementById("product-form-error");
@@ -1185,6 +1269,7 @@
         strategy === "css_selector"
           ? rawSelector || DEFAULT_SELECTOR
           : rawSelector,
+      enabled: enabledInput ? enabledInput.checked : true,
     };
 
     if (formError) {
@@ -1257,7 +1342,14 @@
   // ---------------------------------------------------------------------------
 
   async function handleCheckProduct(productId) {
-    if (state.checkingProductIds.has(productId)) {
+    const product = state.products.find((p) => p.id === productId);
+    if (product && product.enabled === false) {
+      return;
+    }
+    if (
+      state.checkingProductIds.has(productId) ||
+      state.togglingProductIds.has(productId)
+    ) {
       return;
     }
     state.checkingProductIds.add(productId);
@@ -1280,6 +1372,38 @@
       showToast(error.message || "Failed to check product", "error");
     } finally {
       state.checkingProductIds.delete(productId);
+      renderProducts();
+    }
+  }
+
+  async function handleToggleProductEnabled(productId, nextEnabled) {
+    if (state.togglingProductIds.has(productId)) {
+      return;
+    }
+    state.togglingProductIds.add(productId);
+    renderProducts();
+
+    try {
+      const updated = await apiFetch(
+        "/api/products/" + encodeURIComponent(productId) + "/enabled",
+        {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: Boolean(nextEnabled) }),
+        }
+      );
+      if (updated) {
+        const idx = state.products.findIndex((p) => p.id === productId);
+        if (idx !== -1) {
+          state.products[idx] = updated;
+        }
+        const actionWord = updated.enabled === false ? "paused" : "resumed";
+        showToast(`Monitoring ${actionWord} for "${updated.name}"`, "success");
+      }
+      await refreshDashboard({ silent: true });
+    } catch (error) {
+      showToast(error.message || "Failed to update monitoring state", "error");
+    } finally {
+      state.togglingProductIds.delete(productId);
       renderProducts();
     }
   }
@@ -1319,10 +1443,23 @@
 
     try {
       const result = await apiFetch("/api/check-all", { method: "POST" });
-      showToast(
-        `Checked ${result.checked} product(s): ${result.in_stock_count} in stock, ${result.out_of_stock_count} out of stock.`,
-        result.in_stock_count > 0 ? "success" : "info"
-      );
+      const skippedCount = result.skipped_count ?? 0;
+      if (result.checked === 0 && skippedCount > 0) {
+        showToast(
+          "All monitored products are paused — nothing checked.",
+          "info"
+        );
+      } else if (skippedCount > 0) {
+        showToast(
+          `Checked ${result.checked} product(s) (${skippedCount} paused/skipped): ${result.in_stock_count} in stock, ${result.out_of_stock_count} out of stock.`,
+          result.in_stock_count > 0 ? "success" : "info"
+        );
+      } else {
+        showToast(
+          `Checked ${result.checked} product(s): ${result.in_stock_count} in stock, ${result.out_of_stock_count} out of stock.`,
+          result.in_stock_count > 0 ? "success" : "info"
+        );
+      }
       await refreshDashboard({ silent: true });
     } catch (error) {
       showToast(error.message || "Failed to check all products", "error");
@@ -1930,6 +2067,16 @@
         const deleteBtn = event.target.closest(".js-delete-product");
         if (deleteBtn) {
           handleDeleteProduct(Number(deleteBtn.dataset.id));
+        }
+      });
+
+      productsGrid.addEventListener("change", (event) => {
+        const toggleInput = event.target.closest(".js-toggle-product-enabled");
+        if (toggleInput) {
+          handleToggleProductEnabled(
+            Number(toggleInput.dataset.id),
+            toggleInput.checked
+          );
         }
       });
     }

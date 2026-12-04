@@ -21,6 +21,7 @@ from notifications import (
 )
 from stock_checker import (
     VALID_STRATEGIES,
+    ProductPausedError,
     StockChecker,
     StockMonitor,
 )
@@ -49,6 +50,7 @@ class StatusResponse(BaseModel):
     total_products: int
     in_stock_count: int
     out_of_stock_count: int
+    paused_count: int = 0
     discord_configured: bool
     discord_connected: bool
     notifications_enabled: bool
@@ -74,6 +76,7 @@ class ProductResponse(BaseModel):
     strategy: str = "auto"
     strategy_details: Optional[str] = None
     in_stock: bool
+    enabled: bool = True
     current_price: Optional[float] = None
     currency: str = "USD"
     previous_price: Optional[float] = None
@@ -88,6 +91,7 @@ class ProductCreateRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
     selector: Optional[str] = Field(default=None, max_length=500)
     strategy: str = Field(default="auto", max_length=50)
+    enabled: bool = True
 
     @field_validator("name")
     @classmethod
@@ -125,6 +129,7 @@ class ProductUpdateRequest(BaseModel):
     url: Optional[str] = Field(default=None, min_length=1, max_length=2048)
     selector: Optional[str] = Field(default=None, max_length=500)
     strategy: Optional[str] = Field(default=None, max_length=50)
+    enabled: Optional[bool] = None
 
     @field_validator("name")
     @classmethod
@@ -194,8 +199,13 @@ class PriceHistoryEntryResponse(BaseModel):
     recorded_at: Optional[str] = None
 
 
+class ProductToggleEnabledRequest(BaseModel):
+    enabled: bool
+
+
 class CheckAllResponse(BaseModel):
     checked: int
+    skipped_count: int = 0
     in_stock_count: int
     out_of_stock_count: int
     products: list[ProductResponse]
@@ -400,6 +410,19 @@ def create_app(
     def _get_discord(request: Request) -> DiscordManager:
         return request.app.state.discord_manager
 
+    def _record_toggle_history(
+        active_db: Database, prev: dict[str, Any], curr: dict[str, Any]
+    ) -> None:
+        if curr["enabled"] != prev["enabled"]:
+            state_label = "resumed" if curr["enabled"] else "paused"
+            active_db.add_history(
+                product_id=curr["id"],
+                product_name=curr["name"],
+                status=state_label,
+                notification_sent=False,
+                message=f"Monitoring {state_label} for {curr['name']}.",
+            )
+
     # ------------------------------------------------------------------
     # Health & Status
     # ------------------------------------------------------------------
@@ -417,13 +440,16 @@ def create_app(
         active_discord = _get_discord(request)
 
         products = active_db.list_products()
-        in_stock = sum(1 for p in products if p["in_stock"])
-        total = len(products)
+        enabled_products = [p for p in products if p.get("enabled", True)]
+        paused_count = len(products) - len(enabled_products)
+        in_stock = sum(1 for p in enabled_products if p["in_stock"])
+        out_of_stock = len(enabled_products) - in_stock
 
         return StatusResponse(
-            total_products=total,
+            total_products=len(products),
             in_stock_count=in_stock,
-            out_of_stock_count=total - in_stock,
+            out_of_stock_count=out_of_stock,
+            paused_count=paused_count,
             discord_configured=active_discord.is_configured(),
             discord_connected=active_discord.is_connected(),
             notifications_enabled=active_monitor.notifications_enabled(),
@@ -457,6 +483,7 @@ def create_app(
                 url=payload.url,
                 selector=payload.selector or "",
                 strategy=payload.strategy,
+                enabled=payload.enabled,
             )
         except DuplicateProductError as exc:
             raise HTTPException(
@@ -505,6 +532,7 @@ def create_app(
                 url=payload.url,
                 selector=next_selector,
                 strategy=payload.strategy,
+                enabled=payload.enabled,
             )
         except DuplicateProductError as exc:
             raise HTTPException(
@@ -516,6 +544,31 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Product with id {product_id} not found.",
             )
+        if payload.enabled is not None:
+            _record_toggle_history(active_db, existing, updated)
+        return updated
+
+    @application.patch(
+        "/api/products/{product_id}/enabled", response_model=ProductResponse
+    )
+    async def toggle_product_enabled(
+        product_id: int, payload: ProductToggleEnabledRequest, request: Request
+    ) -> dict[str, Any]:
+        """Pause or resume stock monitoring for a single product."""
+        active_db = _get_db(request)
+        existing = active_db.get_product(product_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Product with id {product_id} not found.",
+            )
+        updated = active_db.set_product_enabled(product_id, payload.enabled)
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Product with id {product_id} not found.",
+            )
+        _record_toggle_history(active_db, existing, updated)
         return updated
 
     @application.delete("/api/products/{product_id}")
@@ -534,7 +587,13 @@ def create_app(
     )
     async def check_single_product(product_id: int, request: Request) -> dict[str, Any]:
         """Trigger an immediate stock check for a single product."""
-        updated = await _get_monitor(request).check_product_by_id(product_id)
+        try:
+            updated = await _get_monitor(request).check_product_by_id(product_id)
+        except ProductPausedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
         if updated is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -562,11 +621,15 @@ def create_app(
 
     @application.post("/api/check-all", response_model=CheckAllResponse)
     async def check_all_products(request: Request) -> dict[str, Any]:
-        """Trigger an immediate stock check for all monitored products."""
+        """Trigger an immediate stock check for all enabled monitored products."""
         products = await _get_monitor(request).check_all(record_unchanged=True)
+        skipped_count = sum(
+            1 for p in _get_db(request).list_products() if not p.get("enabled", True)
+        )
         in_stock = sum(1 for p in products if p["in_stock"])
         return {
             "checked": len(products),
+            "skipped_count": skipped_count,
             "in_stock_count": in_stock,
             "out_of_stock_count": len(products) - in_stock,
             "products": products,

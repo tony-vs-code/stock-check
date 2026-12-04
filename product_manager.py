@@ -16,6 +16,7 @@ class Product:
     strategy: str = "auto"
     strategy_details: Optional[str] = None
     in_stock: bool = False
+    enabled: bool = True
     current_price: Optional[float] = None
     currency: str = "USD"
     previous_price: Optional[float] = None
@@ -35,6 +36,7 @@ class Product:
             "strategy": self.strategy,
             "strategy_details": self.strategy_details,
             "in_stock": self.in_stock,
+            "enabled": self.enabled,
             "current_price": self.current_price,
             "currency": self.currency,
             "previous_price": self.previous_price,
@@ -47,6 +49,7 @@ class Product:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Product":
         """Create product from dictionary."""
+        raw_enabled = data.get("enabled", True)
         return cls(
             id=data.get("id"),
             name=data["name"],
@@ -55,6 +58,7 @@ class Product:
             strategy=data.get("strategy") or "auto",
             strategy_details=data.get("strategy_details"),
             in_stock=bool(data.get("in_stock", False)),
+            enabled=True if raw_enabled is None else bool(raw_enabled),
             current_price=data.get("current_price"),
             currency=data.get("currency") or "USD",
             previous_price=data.get("previous_price"),
@@ -78,6 +82,7 @@ class ProductManager:
         selector: str = "",
         strategy: str = "auto",
         strategy_details: Optional[str] = None,
+        enabled: bool = True,
     ) -> bool:
         """Add a new product. Returns True if successful, False if already exists."""
         try:
@@ -87,6 +92,7 @@ class ProductManager:
                 selector=selector,
                 strategy=strategy,
                 strategy_details=strategy_details,
+                enabled=enabled,
             )
             return True
         except DuplicateProductError:
@@ -100,6 +106,7 @@ class ProductManager:
         selector: Optional[str] = None,
         strategy: Optional[str] = None,
         strategy_details: Optional[str] = None,
+        enabled: Optional[bool] = None,
     ) -> Optional[Product]:
         """Update an existing product by ID and return the updated Product."""
         row = self.db.update_product(
@@ -109,8 +116,17 @@ class ProductManager:
             selector=selector,
             strategy=strategy,
             strategy_details=strategy_details,
+            enabled=enabled,
         )
         return Product.from_dict(row) if row else None
+
+    def set_product_enabled(self, name: str, enabled: bool) -> Optional[Product]:
+        """Enable or pause monitoring for a product by name."""
+        row = self.db.get_product_by_name(name)
+        if row is None:
+            return None
+        updated = self.db.set_product_enabled(row["id"], enabled)
+        return Product.from_dict(updated) if updated else None
 
     def remove_product(self, name: str) -> bool:
         """Remove a product by name. Returns True if successful, False if not found."""
@@ -140,6 +156,13 @@ class ProductManager:
             return "No products are currently being monitored."
 
         product_list = "\n".join(
-            [f"• **{name}**: <{product.url}>" for name, product in products.items()]
+            [
+                (
+                    f"• **{name}**: <{product.url}>"
+                    if product.enabled
+                    else f"• **{name}** (Paused): <{product.url}>"
+                )
+                for name, product in products.items()
+            ]
         )
         return f"**Currently Monitoring ({len(products)} products):**\n{product_list}"
